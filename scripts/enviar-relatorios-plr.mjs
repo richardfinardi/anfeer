@@ -24,15 +24,24 @@ if(!/^https:\/\/script\.google\.com\/macros\/s\/[^/]+\/exec\/?$/.test(scriptUrl|
 if(!chave||chave.length<20)
   throw Error('Configure ANFEER_PLR_WEBAPP_KEY nos Secrets do GitHub.');
 const host=process.env.REPORT_LOCAL_URL||'http://127.0.0.1:8123/apontamento/index.html';
+const localUrl=new URL(host);
+if(localUrl.protocol!=='http:' || !['127.0.0.1','localhost'].includes(localUrl.hostname) ||
+    localUrl.pathname!=='/apontamento/index.html' || localUrl.username || localUrl.password)
+  throw Error('A geração automatizada exige a cópia local do painel PLR.');
 const browser=await chromium.launch({headless:true,args:['--no-sandbox']});
 try{
   const context=await browser.newContext({locale:'pt-BR',timezoneId:'America/Sao_Paulo',
     acceptDownloads:false,javaScriptEnabled:true});
-  await context.addInitScript(()=>{
-    // A página exige a existência de sessão, mas não usa um token de sessão
-    // para buscar os dados públicos da API. Nenhuma credencial pessoal é simulada.
-    localStorage.setItem('anfeer_user',JSON.stringify({modo:'relatorio_automatizado'}));
-  });
+  // O runner usa somente o HTML do checkout servido em loopback.
+  // O guard publicado continua intacto; nenhum token de portal é criado.
+  // Substitui exclusivamente o recurso local do guard neste navegador efêmero.
+  await context.route(u=>u.origin===localUrl.origin && u.pathname==='/auth-guard.js',route=>
+    route.fulfill({status:200,contentType:'application/javascript',body:
+      "window.anfeerAuthReady=Promise.resolve(true);document.documentElement.style.visibility='visible';"}));
+  await context.addInitScript(origin=>{
+    if(location.origin===origin)
+      localStorage.setItem('anfeer_user',JSON.stringify({modo:'relatorio_automatizado'}));
+  },localUrl.origin);
   await context.route(/^https:\/\/anfeer\.consultoriarf\.net\//,async route=>{
     const u=route.request().url();
     try {
@@ -53,13 +62,34 @@ try{
   const errosPagina=[];
   pagina.on('pageerror',e=>errosPagina.push(String(e.message)));
   await pagina.goto(host,{waitUntil:'domcontentloaded',timeout:60000});
-  await pagina.waitForFunction(()=>{
-    return typeof dadosPLRCarregados!=='undefined' && dadosPLRCarregados &&
-      typeof plrGerarQuatroPdfs==='function' &&
-      typeof criarPdfIndicadoresPLR==='function' &&
-      typeof criarPdfGerencialPLR==='function' &&
-      Boolean(window.jspdf?.jsPDF?.API?.autoTable);
-  },null,{timeout:120000});
+  if(new URL(pagina.url()).origin!==localUrl.origin ||
+      new URL(pagina.url()).pathname!==localUrl.pathname)
+    throw Error('O painel local foi redirecionado antes da inicialização.');
+  try {
+    // Os três endpoints são consultados em sequência; cada um tem até 60s.
+    await pagina.waitForFunction(()=>{
+      return typeof dadosPLRCarregados!=='undefined' && dadosPLRCarregados &&
+        typeof plrGerarQuatroPdfs==='function' &&
+        typeof criarPdfIndicadoresPLR==='function' &&
+        typeof criarPdfGerencialPLR==='function' &&
+        Boolean(window.jspdf?.jsPDF?.API?.autoTable);
+    },null,{timeout:210000});
+  } catch(e) {
+    const diagnostico=await pagina.evaluate(()=>({
+      dados:typeof dadosPLRCarregados!=='undefined' && dadosPLRCarregados,
+      horas:typeof rawHoras!=='undefined' && Array.isArray(rawHoras)?rawHoras.length:null,
+      prevReal:typeof rawPrevReal!=='undefined' && Array.isArray(rawPrevReal)?rawPrevReal.length:null,
+      gerar:typeof plrGerarQuatroPdfs==='function',
+      indicadores:typeof criarPdfIndicadoresPLR==='function',
+      gerencial:typeof criarPdfGerencialPLR==='function',
+      jspdf:Boolean(window.jspdf?.jsPDF?.API?.autoTable),
+      erroCarga:document.getElementById('loading-erros')?.textContent?.includes('Erro ao carregar dados da API')||false
+    })).catch(()=>({paginaIndisponivel:true}));
+    console.error('Diagnóstico da inicialização PLR:',JSON.stringify(diagnostico));
+    if(errosPagina.length)console.error('Erros JavaScript:',errosPagina.slice(0,5).join(' / '));
+    throw e;
+  }
+  console.log('Painel local inicializado; dados e geradores de PDF disponíveis.');
   // Leitura do banco compartilhado antes de gerar os documentos.
   const snapshot=await pagina.evaluate(async ({url,key})=>{
     const dados=await plrDriveLer({url,key});
